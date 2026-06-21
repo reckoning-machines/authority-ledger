@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 from typing import Any
 
 import sqlalchemy as sa
+from sqlalchemy.engine import Connection
 from sqlalchemy.engine import Engine
 
 from authority_ledger.schema import authority_transfer
@@ -33,8 +35,9 @@ class CurrentResult:
 
 
 class AuthorityLedger:
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, *, use_advisory_lock: bool | None = None) -> None:
         self._engine = engine
+        self._use_advisory_lock = use_advisory_lock
 
     def transfer(
         self,
@@ -48,12 +51,7 @@ class AuthorityLedger:
         created_at = datetime.now(timezone.utc)
 
         with self._engine.begin() as connection:
-            latest = connection.execute(
-                _latest_transfer_query(boundary).with_only_columns(
-                    authority_transfer.c.to_authority_type,
-                    authority_transfer.c.to_authority_id,
-                )
-            ).first()
+            latest = self._prepare_transfer_transaction(connection, boundary)
 
             from_authority_type = latest.to_authority_type if latest is not None else None
             from_authority_id = latest.to_authority_id if latest is not None else None
@@ -113,6 +111,63 @@ class AuthorityLedger:
 
         return [TransferResult(**dict(row._mapping)) for row in rows]
 
+    def explain(self, boundary: str) -> dict[str, Any] | None:
+        with self._engine.connect() as connection:
+            row = connection.execute(
+                _latest_transfer_query(boundary).with_only_columns(
+                    authority_transfer.c.to_authority_type,
+                    authority_transfer.c.to_authority_id,
+                    authority_transfer.c.assignment_reason_code,
+                    authority_transfer.c.created_at,
+                    authority_transfer.c.from_authority_type,
+                    authority_transfer.c.from_authority_id,
+                    authority_transfer.c.transfer_reason_code,
+                )
+            ).first()
+
+        if row is None:
+            return None
+
+        return {
+            "who": {
+                "authority_type": row.to_authority_type,
+                "authority_id": row.to_authority_id,
+            },
+            "why_governs": row.assignment_reason_code,
+            "since_when": row.created_at,
+            "previous": {
+                "authority_type": row.from_authority_type,
+                "authority_id": row.from_authority_id,
+            },
+            "why_changed": row.transfer_reason_code,
+        }
+
+    def _prepare_transfer_transaction(self, connection: Connection, boundary: str) -> Any | None:
+        self._acquire_boundary_transfer_lock(connection, boundary)
+        return self._read_latest_authority(connection, boundary)
+
+    def _read_latest_authority(self, connection: Connection, boundary: str) -> Any | None:
+        return connection.execute(
+            _latest_transfer_query(boundary).with_only_columns(
+                authority_transfer.c.to_authority_type,
+                authority_transfer.c.to_authority_id,
+            )
+        ).first()
+
+    def _acquire_boundary_transfer_lock(self, connection: Connection, boundary: str) -> None:
+        if not self._should_use_advisory_lock():
+            return
+
+        connection.execute(
+            sa.text("SELECT pg_advisory_xact_lock(:lock_key)"),
+            {"lock_key": _advisory_lock_key(boundary)},
+        )
+
+    def _should_use_advisory_lock(self) -> bool:
+        if self._use_advisory_lock is not None:
+            return self._use_advisory_lock
+        return self._engine.dialect.name == "postgresql"
+
 
 def _latest_transfer_query(boundary: str) -> sa.Select[tuple[Any, ...]]:
     return (
@@ -124,6 +179,11 @@ def _latest_transfer_query(boundary: str) -> sa.Select[tuple[Any, ...]]:
         )
         .limit(1)
     )
+
+
+def _advisory_lock_key(boundary: str) -> int:
+    digest = hashlib.blake2b(str(boundary).encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="big", signed=True)
 
 
 __all__ = ["AuthorityLedger", "CurrentResult", "TransferResult"]
